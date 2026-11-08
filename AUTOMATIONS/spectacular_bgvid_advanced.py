@@ -6,6 +6,7 @@ import os
 import time
 from io import BytesIO
 from PIL import Image
+import numpy as np
 import textwrap
 from pydub import AudioSegment
 import subprocess
@@ -62,6 +63,8 @@ VIDEO_PATH = os.path.join(BASE_DIR, VIDEO_FILENAME)
 SOUND_PATH = os.path.join(BASE_DIR, SOUND_FILENAME)
 
 # Frames directory and metadata file
+# The scene only ever shows the first 150 background frames (a 5 s loop at 30 fps), so only those are extracted.
+MAX_BG_FRAMES = 150
 FRAMES_DIR = os.path.join(BASE_DIR, "video_frames")
 METADATA_PATH = os.path.join(FRAMES_DIR, "frames_meta.json")
 
@@ -171,14 +174,16 @@ def extract_video_frames(video_file, fps=30):
         pass
 
     for fname in os.listdir(output_dir):
-        if fname.endswith(".png"):
+        if fname.lower().endswith((".png", ".jpg")):
             try:
                 os.remove(os.path.join(output_dir, fname))
             except Exception:
                 pass
                 
-    frame_pattern = os.path.join(output_dir, "frame%03d.png")
-    command = [FFMPEG_EXE, "-y", "-i", video_file, "-vf", f"fps={fps}", frame_pattern]
+    frame_pattern = os.path.join(output_dir, "frame%03d.jpg")
+    # Only the frames that are used, at most 1920 px wide, as JPEG (not every frame of the whole clip as PNG).
+    command = [FFMPEG_EXE, "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", video_file,
+               "-frames:v", str(MAX_BG_FRAMES), "-vf", f"fps={fps},scale='min(1920,iw)':-2", "-q:v", "2", frame_pattern]
     logging.info(f"Extracting frames from video via ffmpeg: fps={fps}")
     try:
         subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
@@ -186,7 +191,7 @@ def extract_video_frames(video_file, fps=30):
         logging.warning(f"ffmpeg extraction failed: {e}")
         return []
 
-    frame_files = [os.path.join(output_dir, f) for f in os.listdir(output_dir) if f.endswith(".png")]
+    frame_files = [os.path.join(output_dir, f) for f in os.listdir(output_dir) if f.lower().endswith(".jpg")]
     frame_files = sorted(frame_files)
     if frame_files:
         if video_mtime is not None:
@@ -950,25 +955,27 @@ class AnimatedQuoteWithBackground(Scene):
         # Break Media Into Constituent Images
         video_frames = extract_video_frames(video_background_file, fps=30)
         
-        if not video_frames:
+        bg_frames = video_frames[:MAX_BG_FRAMES] if video_frames else []
+        if not bg_frames:
             logging.error("No background frames available. Scene will drop visual backdrop channels.")
-            bg_pool = []
-        else:
-            bg_pool = [
-                ImageMobject(img).scale_to_fit_width(config.frame_width) 
-                for img in video_frames[:150] 
-            ]
 
-        if bg_pool:
-            bg_container = bg_pool[0].copy()
-            bg_container.set_z_index(-10) 
-            self.add(bg_container) 
+        if bg_frames:
+            # One ImageMobject only (it used to build 150 of them up front, ~1 GB of memory and seconds of start-up).
+            bg_container = ImageMobject(bg_frames[0]).scale_to_fit_width(config.frame_width)
+            bg_container.set_z_index(-10)
+            self.add(bg_container)
+            _last_idx = {"v": -1}
 
             def rapid_image_swap(mob, dt):
-                swap_speed = 15  
+                # Runs on EVERY rendered frame, but the background only changes 15 times per second:
+                # read a frame only when the index really changes and swap the pixels in place.
+                swap_speed = 15
                 time_val = getattr(self.renderer, 'time', 0) if hasattr(self, 'renderer') else 0
-                index = int((time_val * swap_speed) % len(bg_pool))
-                mob.become(bg_pool[index])
+                index = int((time_val * swap_speed) % len(bg_frames))
+                if index == _last_idx["v"]:
+                    return
+                _last_idx["v"] = index
+                mob.pixel_array = np.array(Image.open(bg_frames[index]).convert("RGBA"))
 
             bg_container.add_updater(rapid_image_swap)
 

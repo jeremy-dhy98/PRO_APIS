@@ -12,6 +12,7 @@ from pydub import AudioSegment
 import random
 import shutil
 from PIL import Image
+import numpy as np
 import imageio_ffmpeg
 
 
@@ -29,6 +30,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BG_VIDEOS_DIR = os.environ.get("BG_VIDEOS_DIR", os.path.join(BASE_DIR, "bg_videos"))
 BG_SOUNDS_DIR = os.environ.get("BG_SOUNDS_DIR", os.path.join(BASE_DIR, "bg_sounds"))
 FRAMES_DIR = os.path.join(BASE_DIR, "video_frames")
+# The scene only ever shows the first 150 background frames (a 5 s loop at 30 fps), so only those are extracted.
+MAX_BG_FRAMES = 150
 EXPECTED_VIDEO = os.path.normpath(os.path.join(BASE_DIR, "219305_tiny.mp4"))
 EXPECTED_SOUND = os.path.normpath(os.path.abspath(os.path.join(BASE_DIR, "subclip.ogg")))
 CAT_IMAGE_FILENAME = "cat_image.jpg"
@@ -811,18 +814,21 @@ def extract_video_frames(video_file, fps=30):
     if not FFMPEG_EXE:
         logging.warning("FFmpeg executable not configured; cannot extract frames.")
         return []
-    existing = sorted([os.path.join(FRAMES_DIR, f) for f in os.listdir(FRAMES_DIR) if f.endswith('.png')])
+    existing = sorted([os.path.join(FRAMES_DIR, f) for f in os.listdir(FRAMES_DIR) if f.lower().endswith(('.jpg', '.png'))])
     if existing:
         logging.info(f"Using pre-extracted {len(existing)} frames from {FRAMES_DIR}")
         return existing
-    pattern = os.path.join(FRAMES_DIR, "frame%05d.png")
-    cmd = [FFMPEG_EXE, "-y", "-hide_banner", "-loglevel", "error", "-i", video_file, "-vf", f"fps={fps}", pattern]
+    pattern = os.path.join(FRAMES_DIR, "frame%05d.jpg")
+    # Only the frames that are used, at most 1920 px wide, as JPEG: far less to decode, write and read back than
+    # every frame of the whole clip as full-size PNG.
+    cmd = [FFMPEG_EXE, "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", video_file,
+           "-frames:v", str(MAX_BG_FRAMES), "-vf", f"fps={fps},scale='min(1920,iw)':-2", "-q:v", "2", pattern]
     try:
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     except Exception as e:
         logging.error(f"ffmpeg extraction failed: {e}")
         return []
-    return sorted([os.path.join(FRAMES_DIR, f) for f in os.listdir(FRAMES_DIR) if f.endswith('.png')])
+    return sorted([os.path.join(FRAMES_DIR, f) for f in os.listdir(FRAMES_DIR) if f.lower().endswith(('.jpg', '.png'))])
 
 def fetch_quote(max_attempts=3, timeout=10):
     global quote_data
@@ -978,14 +984,20 @@ class AnimatedQuoteWithBackground(Scene):
             self.add(bg_container)
 
             # Limit framework pool length safely
-            max_frames_pool = video_frames[:150]
+            max_frames_pool = video_frames[:MAX_BG_FRAMES]
 
-            # Optimized updater function avoiding memory leakage / redundant creation arrays
+            # Updater: the background changes 15 times per second, but this runs on EVERY rendered frame (60/s).
+            # So only read a frame when the index really changes, and swap the pixels inside the existing
+            # ImageMobject instead of building (and copying) a new one each time.
+            _last_idx = {"v": -1}
+
             def rapid_image_swap(mob, dt):
-                swap_speed = 15  
+                swap_speed = 15
                 index = int((self.time * swap_speed) % len(max_frames_pool))
-                # Generate/render frame asset contextually on the fly safely
-                mob.become(ImageMobject(max_frames_pool[index]).scale_to_fit_width(config.frame_width))
+                if index == _last_idx["v"]:
+                    return
+                _last_idx["v"] = index
+                mob.pixel_array = np.array(Image.open(max_frames_pool[index]).convert("RGBA"))
 
             bg_container.add_updater(rapid_image_swap)
 
