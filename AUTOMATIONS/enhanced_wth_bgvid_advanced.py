@@ -888,6 +888,7 @@ def fetch_quote(max_attempts=3, timeout=10):
 # ENHANCEMENTS: edge-tts voice (VoiceRSS stays as fallback), bigger quote font, CTA, random background music
 # =========================================================================
 import asyncio as _asyncio
+import sys
 import time as _time
 import subprocess as _subprocess
 from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
@@ -944,9 +945,11 @@ def _edge_tts_to_file(text, out_path, retries=3, timeout=45):
             logging.info(f"edge-tts ({EDGE_TTS_VOICE}) attempt {attempt}/{retries}...")
             _run_coro(_go())
             if os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
-                try:   # even level, with headroom so the gain stage never clips
-                    from pydub.effects import normalize
-                    normalize(AudioSegment.from_file(out_path), headroom=2.0).export(out_path, format="mp3")
+                try:   # louder, more even voice: compress the peaks, then raise the peak to -1 dB (no clipping)
+                    from pydub.effects import normalize, compress_dynamic_range
+                    seg = AudioSegment.from_file(out_path)
+                    seg = compress_dynamic_range(seg, threshold=-24.0, ratio=4.0, attack=5.0, release=60.0)
+                    normalize(seg, headroom=1.0).export(out_path, format="mp3")
                 except Exception as e:
                     logging.warning(f"Could not normalise edge-tts audio ({e}); using it as is.")
                 return True
@@ -1000,6 +1003,83 @@ def create_cta_mobject(frame_width):
     return cta
 
 
+# -------------------------------------------------------------------------
+# Windows file-lock protection: render to a unique temp name, then copy to the usual file name.
+# (Manim cannot overwrite an .mp4 that a player still has open -> "PermissionError: [Errno 13]".)
+# -------------------------------------------------------------------------
+_PREVIEW_REQUESTED = False
+try:
+    if not getattr(config, "output_file", ""):
+        config.output_file = f"_render_{os.getpid()}"       # unique, never locked by an earlier preview
+    _PREVIEW_REQUESTED = bool(getattr(config, "preview", False))
+    if _PREVIEW_REQUESTED:
+        config.preview = False                              # we open the finished file ourselves below
+except Exception as _e:
+    logging.warning(f"Could not enable lock-safe output ({_e}); using Manim defaults.")
+
+
+def _open_media(path):
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            _subprocess.Popen(["open", path])
+        else:
+            _subprocess.Popen(["xdg-open", path])
+    except Exception as e:
+        logging.warning(f"Could not open preview ({e}); open it manually: {path}")
+
+
+def _find_rendered_file(scene):
+    fw = getattr(getattr(scene, "renderer", None), "file_writer", None)
+    for attr in ("final_file_path", "movie_file_path", "output_file_path"):
+        p = getattr(fw, attr, None)
+        if p and os.path.exists(str(p)):
+            return str(p)
+    stem = str(getattr(config, "output_file", "") or "")
+    best, best_t = None, 0.0
+    for root, _d, files in os.walk(str(config.media_dir)):
+        if "partial_movie_files" in root:
+            continue
+        for f in files:
+            if os.path.splitext(f)[0] == stem and f.lower().endswith((".mp4", ".mov", ".webm")):
+                p = os.path.join(root, f)
+                if os.path.getmtime(p) > best_t:
+                    best, best_t = p, os.path.getmtime(p)
+    return best
+
+
+class _LockSafeScene(Scene):
+    """Scene whose finished video is copied to <SceneName>.mp4 even if an old copy is locked by a player."""
+
+    def render(self, preview=False):
+        result = super().render(False)
+        temp = _find_rendered_file(self)
+        final = temp
+        if temp and os.path.basename(temp).startswith("_render_"):
+            import shutil as _shutil
+            ext = os.path.splitext(temp)[1]
+            final = os.path.join(os.path.dirname(temp), type(self).__name__ + ext)
+            try:
+                if os.path.exists(final):
+                    os.remove(final)
+                _shutil.copyfile(temp, final)
+            except OSError as e:     # old file still open in a player: keep this render under a new name
+                final = os.path.join(os.path.dirname(temp), f"{type(self).__name__}_{int(_time.time())}{ext}")
+                logging.warning(f"Could not overwrite the previous video ({e}); saved as {final}")
+                _shutil.copyfile(temp, final)
+            for leftover in (temp, os.path.splitext(temp)[0] + ".wav"):   # temp video + Manim's temp audio
+                try:
+                    if os.path.exists(leftover):
+                        os.remove(leftover)
+                except OSError:
+                    pass
+            logging.info(f"Final video: {final}")
+        if final and (preview or _PREVIEW_REQUESTED):
+            _open_media(final)
+        return result
+
+
 def fetch_voiceover(quote, api_key, fallback_silent_duration=4, max_retries=3, retry_delay=3.0):
     """edge-tts first; the original VoiceRSS voice (then silence) is the fallback."""
     global voiceover_file, _voiceover_cached_quote, VOICE_GAIN_DB
@@ -1036,7 +1116,7 @@ def create_quote_mobjects(quote_text, quote_author, frame_width, frame_height):
     a.set_color(YELLOW)
     return q, a
 
-class AnimatedQuoteWithBackground(Scene):
+class AnimatedQuoteWithBackground(_LockSafeScene):
     def construct(self):
         
         # 1. Run the new image fetcher right at the beginning of the scene
@@ -1103,7 +1183,7 @@ class AnimatedQuoteWithBackground(Scene):
             try:
                 looped_effect = loop_sound(bed_sound, total_duration)
                 if looped_effect and os.path.exists(looped_effect):
-                    self.add_sound(looped_effect, gain=-5)
+                    self.add_sound(looped_effect, gain=-10)
             except Exception as e:
                 logging.warning(f"Background sound loading failed: {e}")
 

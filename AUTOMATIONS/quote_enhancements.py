@@ -50,7 +50,7 @@ from manim import (
 )
 from PIL import Image
 from pydub import AudioSegment
-from pydub.effects import normalize
+from pydub.effects import compress_dynamic_range, normalize
 
 WordTiming = Tuple[str, float, float]  # (word, start_seconds, end_seconds) relative to voice start
 
@@ -80,7 +80,7 @@ CTA_HOLD = 1.6         # CTA time on screen before the fade out
 FADE_OUT = 0.5
 ZOOM_AMOUNT = 0.07     # 7 % slow push-in over the whole video
 DIM_OPACITY = 0.42     # darkness of the overlay that sits on the background
-BED_DB = -18.0         # music level (every track is peak-normalised first, so levels are consistent)
+BED_DB = -20.0         # music level (every track is peak-normalised first, so levels are consistent)
 BED_DUCK_DB = -6.0     # extra reduction while the voice speaks
 SWAP_FPS = 15          # background frame rate (original behaviour)
 
@@ -358,7 +358,9 @@ def build_audio_mix(voice_path: Optional[str], bed_path: Optional[str], total: f
 
         voice = None
         if voice_path and os.path.exists(voice_path):
-            voice = normalize(AudioSegment.from_file(voice_path).set_frame_rate(44100).set_channels(2), headroom=1.5)
+            voice = AudioSegment.from_file(voice_path).set_frame_rate(44100).set_channels(2)
+            voice = compress_dynamic_range(voice, threshold=-24.0, ratio=4.0, attack=5.0, release=60.0)
+            voice = normalize(voice, headroom=1.0)
             if voice_start * 1000 + len(voice) > total_ms:
                 voice = voice[: max(0, total_ms - int(voice_start * 1000))]
 
