@@ -352,7 +352,7 @@ def fetch_quote(max_attempts=3, timeout=8):
     return result
 
 
-def fetch_voiceover(
+def fetch_voiceover_voicerss(
     quote: str,
     api_key: str,
     max_retries: int = 3,
@@ -455,19 +455,154 @@ def fetch_voiceover(
     _voiceover_cached_quote = quote
     return voiceover_file
     
+# =========================================================================
+# ENHANCEMENTS: edge-tts voice (VoiceRSS stays as fallback), bigger quote font, CTA, random background music
+# =========================================================================
+import asyncio as _asyncio
+import time as _time
+import subprocess as _subprocess
+from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
+
+EDGE_TTS_ENABLED = os.environ.get("EDGE_TTS_ENABLED", "1").strip().lower() not in ("0", "false", "no")
+EDGE_TTS_VOICE = os.environ.get("EDGE_TTS_VOICE", "en-US-GuyNeural").strip()   # e.g. en-US-AndrewNeural, en-GB-RyanNeural
+EDGE_TTS_RATE = os.environ.get("EDGE_TTS_RATE", "-5%").strip()
+EDGE_TTS_PITCH = os.environ.get("EDGE_TTS_PITCH", "+0Hz").strip()
+
+QUOTE_FONT_SIZE = int(os.environ.get("QUOTE_FONT_SIZE", "60"))     # was Manim's default (48) shrunk to fit 40-char lines
+QUOTE_WRAP_CHARS = int(os.environ.get("QUOTE_WRAP_CHARS", "26"))   # shorter lines => bigger letters at the same frame width
+AUTHOR_FONT_SIZE = int(os.environ.get("AUTHOR_FONT_SIZE", "32"))   # was 24
+CTA_TEXT = os.environ.get("QUOTE_CTA", "Follow for daily inspiration").strip()
+CTA_FONT_SIZE = int(os.environ.get("CTA_FONT_SIZE", "34"))
+CTA_TIME = 0.8     # seconds for the CTA to fade in
+CTA_HOLD = 1.2     # seconds the CTA stays on screen after it appears
+
+MUSIC_DIR = os.environ.get("QUOTE_MUSIC_DIR", "").strip() or os.path.join(os.path.dirname(os.path.abspath(__file__)), "music")
+MUSIC_EXTS = (".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus")
+
+VOICE_GAIN_DB = 10          # gain applied to the voice track (VoiceRSS needed a boost; edge-tts does not)
+EDGE_VOICE_GAIN_DB = 0
+
+
+def _speakable(text):
+    return (text or "").strip().strip('"\u201c\u201d').strip()
+
+
+def _run_coro(coro):
+    try:
+        _asyncio.get_running_loop()
+    except RuntimeError:
+        return _asyncio.run(coro)
+    with _ThreadPoolExecutor(max_workers=1) as ex:      # inside a running loop (e.g. Jupyter)
+        return ex.submit(_asyncio.run, coro).result()
+
+
+def _edge_tts_to_file(text, out_path, retries=3, timeout=45):
+    """Synthesize `text` with edge-tts into out_path (mp3). Returns True on success."""
+    if not EDGE_TTS_ENABLED:
+        return False
+    try:
+        import edge_tts
+    except ImportError:
+        logging.warning("edge-tts is not installed (pip install edge-tts); using the VoiceRSS fallback voice.")
+        return False
+
+    async def _go():
+        comm = edge_tts.Communicate(text, EDGE_TTS_VOICE, rate=EDGE_TTS_RATE, pitch=EDGE_TTS_PITCH)
+        await _asyncio.wait_for(comm.save(out_path), timeout=timeout)
+
+    for attempt in range(1, retries + 1):
+        try:
+            logging.info(f"edge-tts ({EDGE_TTS_VOICE}) attempt {attempt}/{retries}...")
+            _run_coro(_go())
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
+                try:   # even level, with headroom so the gain stage never clips
+                    from pydub.effects import normalize
+                    normalize(AudioSegment.from_file(out_path), headroom=2.0).export(out_path, format="mp3")
+                except Exception as e:
+                    logging.warning(f"Could not normalise edge-tts audio ({e}); using it as is.")
+                return True
+            raise RuntimeError("edge-tts produced an empty file")
+        except Exception as e:
+            logging.warning(f"edge-tts attempt {attempt}/{retries} failed: {e}")
+            try:
+                if os.path.exists(out_path):
+                    os.remove(out_path)
+            except OSError:
+                pass
+            if attempt < retries:
+                _time.sleep(2.0 * attempt)
+    return False
+
+
+def _music_playable(path):
+    try:
+        if os.path.getsize(path) < 4096:       # empty files / Git LFS pointers are far smaller
+            return False
+        exe = globals().get("FFMPEG_EXE") or "ffmpeg"
+        r = _subprocess.run([exe, "-v", "error", "-nostdin", "-t", "1", "-i", path, "-f", "null", "-"],
+                            stdout=_subprocess.DEVNULL, stderr=_subprocess.PIPE, timeout=30)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def pick_music():
+    """Random playable track from the "music" folder next to the scripts, or None (then the old sound is used)."""
+    if not os.path.isdir(MUSIC_DIR):
+        return None
+    tracks = []
+    for root, _dirs, files in os.walk(MUSIC_DIR):
+        tracks += [os.path.join(root, f) for f in files if f.lower().endswith(MUSIC_EXTS)]
+    random.shuffle(tracks)
+    for p in tracks:
+        if _music_playable(p):
+            logging.info(f"Background music: {os.path.basename(p)} (1 of {len(tracks)})")
+            return p
+        logging.warning(f"Skipping unreadable music file: {p}")
+    return None
+
+
+def create_cta_mobject(frame_width):
+    cta = Text(CTA_TEXT, font_size=CTA_FONT_SIZE)
+    cta.set_color(WHITE)
+    if cta.width > frame_width * 0.9:
+        cta.scale(frame_width * 0.9 / cta.width)
+    cta.to_edge(DOWN, buff=0.5)
+    return cta
+
+
+def fetch_voiceover(quote, api_key, max_retries=3, retry_delay=3.0):
+    """edge-tts first; the original VoiceRSS voice (then silence) is the fallback."""
+    global voiceover_file, _voiceover_cached_quote, VOICE_GAIN_DB
+    for fn in ("voiceover.mp3", "voiceover.wav"):
+        if os.path.exists(fn):
+            try:
+                os.remove(fn)
+            except Exception:
+                pass
+    if _edge_tts_to_file(_speakable(quote), "voiceover.mp3"):
+        voiceover_file = "voiceover.mp3"
+        _voiceover_cached_quote = quote
+        VOICE_GAIN_DB = EDGE_VOICE_GAIN_DB
+        return voiceover_file
+    logging.info("edge-tts unavailable; using the VoiceRSS fallback voice.")
+    VOICE_GAIN_DB = 10
+    return fetch_voiceover_voicerss(quote, api_key, max_retries, retry_delay)
+
+
 def create_quote_mobjects(quote_text, quote_author, frame_width, frame_height):
     """Creates properly formatted text layout components for Manim render matrix configurations."""
-    wrapped_quote = "\n".join(textwrap.wrap(quote_text, width=40))
+    wrapped_quote = "\n".join(textwrap.wrap(quote_text, width=QUOTE_WRAP_CHARS))
     
-    quote_mobject = Paragraph(wrapped_quote, alignment="center", line_spacing=0.6)
+    quote_mobject = Paragraph(wrapped_quote, alignment="center", line_spacing=0.6, font_size=QUOTE_FONT_SIZE)
     quote_mobject.set_color_by_gradient(WHITE, YELLOW)
     
-    max_width = frame_width * 0.8  
-    max_height = frame_height * 0.5  
+    max_width = frame_width * 0.86  
+    max_height = frame_height * 0.58  
     quote_mobject.set_width(min(quote_mobject.width, max_width))
     quote_mobject.set_height(min(quote_mobject.height, max_height))
     
-    author_mobject = Text(f"- {quote_author}", font_size=24)
+    author_mobject = Text(f"- {quote_author}", font_size=AUTHOR_FONT_SIZE)
     author_mobject.set_color(YELLOW)
     
     return quote_mobject, author_mobject
@@ -927,9 +1062,14 @@ class AnimatedQuoteWithBackground(Scene):
         else:
             logging.info(f"Using default total_duration matrix layout: {total_duration:.2f}s")
 
-        if os.path.exists(SOUND_PATH):
+        # make room for the CTA: 2 + 1 + 0.8 + 0.8 (original animations) + CTA fade-in + hold
+        total_duration = max(total_duration, 2.0 + 1.0 + 0.8 + 0.8 + CTA_TIME + CTA_HOLD)
+
+        # random track from the "music" folder, else the original subclip.ogg
+        bed_sound = pick_music() or (SOUND_PATH if os.path.exists(SOUND_PATH) else None)
+        if bed_sound:
             try:
-                looped_effect = loop_sound(SOUND_PATH, total_duration)
+                looped_effect = loop_sound(bed_sound, total_duration)
                 if looped_effect and os.path.exists(looped_effect):
                     self.add_sound(looped_effect, gain=-5)
             except Exception as e:
@@ -983,6 +1123,7 @@ class AnimatedQuoteWithBackground(Scene):
         q_mobj, a_mobj = create_quote_mobjects(display_q, author, self.camera.frame_width, self.camera.frame_height)
         q_mobj.move_to(UP * 0.5)
         a_mobj.next_to(q_mobj, DOWN, buff=0.4)
+        cta_mobj = create_cta_mobject(self.camera.frame_width)
 
         # Render voice track layers onto processing tracks
         if audio and os.path.exists(audio):
@@ -993,9 +1134,9 @@ class AnimatedQuoteWithBackground(Scene):
             if voice_len and voice_len > total_duration + 0.001:
                 trimmed = trim_audio(audio, max_duration=total_duration)
                 if trimmed and os.path.exists(trimmed):
-                    self.add_sound(trimmed, gain=+10)
+                    self.add_sound(trimmed, gain=VOICE_GAIN_DB)
             else:
-                self.add_sound(audio, gain=+10)
+                self.add_sound(audio, gain=VOICE_GAIN_DB)
 
         # Text Animations Timeline
         time_write = 2.0
@@ -1007,8 +1148,9 @@ class AnimatedQuoteWithBackground(Scene):
         self.play(q_mobj.animate.set_color_by_gradient(BLUE, PURPLE), run_time=time_color)
         self.play(q_mobj.animate.scale(1.1), run_time=time_scale)
         self.play(FadeIn(a_mobj, shift=UP), run_time=time_author)
+        self.play(FadeIn(cta_mobj, shift=UP), run_time=CTA_TIME)
 
-        time_used = time_write + time_color + time_scale + time_author
+        time_used = time_write + time_color + time_scale + time_author + CTA_TIME
         remaining_time = total_duration - time_used
 
         if remaining_time > 1e-6:

@@ -165,7 +165,7 @@ def fetch_cat_image(api_key, target_width=1280, target_height=720):
         logging.error(f"Error processing cat image: {e}")
     return None
 
-def fetch_voiceover(quote, api_key):
+def fetch_voiceover_voicerss(quote, api_key):
     """Fetches voiceover for the given quote using VoiceRSS API."""
     if not api_key:
         logging.warning("VOICE_RSS_API_KEY is not set; using silent fallback voiceover.")
@@ -205,14 +205,141 @@ def fetch_voiceover(quote, api_key):
 
     return _create_silent_audio(4, out_path=VOICEOVER_FILE)
 
+# =========================================================================
+# ENHANCEMENTS: edge-tts voice (VoiceRSS stays as fallback), bigger quote font, CTA, random background music
+# =========================================================================
+import asyncio as _asyncio
+import time as _time
+import subprocess as _subprocess
+from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
+
+EDGE_TTS_ENABLED = os.environ.get("EDGE_TTS_ENABLED", "1").strip().lower() not in ("0", "false", "no")
+EDGE_TTS_VOICE = os.environ.get("EDGE_TTS_VOICE", "en-US-GuyNeural").strip()   # e.g. en-US-AndrewNeural, en-GB-RyanNeural
+EDGE_TTS_RATE = os.environ.get("EDGE_TTS_RATE", "-5%").strip()
+EDGE_TTS_PITCH = os.environ.get("EDGE_TTS_PITCH", "+0Hz").strip()
+
+QUOTE_FONT_SIZE = int(os.environ.get("QUOTE_FONT_SIZE", "60"))     # was Manim's default (48) shrunk to fit 40-char lines
+QUOTE_WRAP_CHARS = int(os.environ.get("QUOTE_WRAP_CHARS", "26"))   # shorter lines => bigger letters at the same frame width
+AUTHOR_FONT_SIZE = int(os.environ.get("AUTHOR_FONT_SIZE", "32"))   # was 24
+CTA_TEXT = os.environ.get("QUOTE_CTA", "Follow for daily inspiration").strip()
+CTA_FONT_SIZE = int(os.environ.get("CTA_FONT_SIZE", "34"))
+CTA_TIME = 0.8     # seconds for the CTA to fade in
+CTA_HOLD = 1.2     # seconds the CTA stays on screen after it appears
+
+MUSIC_DIR = os.environ.get("QUOTE_MUSIC_DIR", "").strip() or os.path.join(os.path.dirname(os.path.abspath(__file__)), "music")
+MUSIC_EXTS = (".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus")
+
+VOICE_GAIN_DB = 20          # gain applied to the voice track (VoiceRSS needed a boost; edge-tts does not)
+EDGE_VOICE_GAIN_DB = 0
+
+
+def _speakable(text):
+    return (text or "").strip().strip('"\u201c\u201d').strip()
+
+
+def _run_coro(coro):
+    try:
+        _asyncio.get_running_loop()
+    except RuntimeError:
+        return _asyncio.run(coro)
+    with _ThreadPoolExecutor(max_workers=1) as ex:      # inside a running loop (e.g. Jupyter)
+        return ex.submit(_asyncio.run, coro).result()
+
+
+def _edge_tts_to_file(text, out_path, retries=3, timeout=45):
+    """Synthesize `text` with edge-tts into out_path (mp3). Returns True on success."""
+    if not EDGE_TTS_ENABLED:
+        return False
+    try:
+        import edge_tts
+    except ImportError:
+        logging.warning("edge-tts is not installed (pip install edge-tts); using the VoiceRSS fallback voice.")
+        return False
+
+    async def _go():
+        comm = edge_tts.Communicate(text, EDGE_TTS_VOICE, rate=EDGE_TTS_RATE, pitch=EDGE_TTS_PITCH)
+        await _asyncio.wait_for(comm.save(out_path), timeout=timeout)
+
+    for attempt in range(1, retries + 1):
+        try:
+            logging.info(f"edge-tts ({EDGE_TTS_VOICE}) attempt {attempt}/{retries}...")
+            _run_coro(_go())
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
+                try:   # even level, with headroom so the gain stage never clips
+                    from pydub.effects import normalize
+                    normalize(AudioSegment.from_file(out_path), headroom=2.0).export(out_path, format="mp3")
+                except Exception as e:
+                    logging.warning(f"Could not normalise edge-tts audio ({e}); using it as is.")
+                return True
+            raise RuntimeError("edge-tts produced an empty file")
+        except Exception as e:
+            logging.warning(f"edge-tts attempt {attempt}/{retries} failed: {e}")
+            try:
+                if os.path.exists(out_path):
+                    os.remove(out_path)
+            except OSError:
+                pass
+            if attempt < retries:
+                _time.sleep(2.0 * attempt)
+    return False
+
+
+def _music_playable(path):
+    try:
+        if os.path.getsize(path) < 4096:       # empty files / Git LFS pointers are far smaller
+            return False
+        exe = globals().get("FFMPEG_EXE") or "ffmpeg"
+        r = _subprocess.run([exe, "-v", "error", "-nostdin", "-t", "1", "-i", path, "-f", "null", "-"],
+                            stdout=_subprocess.DEVNULL, stderr=_subprocess.PIPE, timeout=30)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def pick_music():
+    """Random playable track from the "music" folder next to the scripts, or None (then the old sound is used)."""
+    if not os.path.isdir(MUSIC_DIR):
+        return None
+    tracks = []
+    for root, _dirs, files in os.walk(MUSIC_DIR):
+        tracks += [os.path.join(root, f) for f in files if f.lower().endswith(MUSIC_EXTS)]
+    random.shuffle(tracks)
+    for p in tracks:
+        if _music_playable(p):
+            logging.info(f"Background music: {os.path.basename(p)} (1 of {len(tracks)})")
+            return p
+        logging.warning(f"Skipping unreadable music file: {p}")
+    return None
+
+
+def create_cta_mobject(frame_width):
+    cta = Text(CTA_TEXT, font_size=CTA_FONT_SIZE)
+    cta.set_color(WHITE)
+    if cta.width > frame_width * 0.9:
+        cta.scale(frame_width * 0.9 / cta.width)
+    cta.to_edge(DOWN, buff=0.5)
+    return cta
+
+
+def fetch_voiceover(quote, api_key):
+    """edge-tts first; the original VoiceRSS voice (then silence) is the fallback."""
+    global VOICE_GAIN_DB
+    if _edge_tts_to_file(_speakable(quote), VOICEOVER_FILE):
+        VOICE_GAIN_DB = EDGE_VOICE_GAIN_DB
+        return VOICEOVER_FILE
+    logging.info("edge-tts unavailable; using the VoiceRSS fallback voice.")
+    VOICE_GAIN_DB = 20
+    return fetch_voiceover_voicerss(quote, api_key)
+
+
 def create_quote_mobjects(quote_text, quote_author, frame_width, frame_height):
     """Creates properly formatted text objects for the quote and author."""
-    wrapped_quote = "\n".join(textwrap.wrap(quote_text, width=40))
-    quote_mobject = Paragraph(wrapped_quote, alignment="center", line_spacing=0.6)
+    wrapped_quote = "\n".join(textwrap.wrap(quote_text, width=QUOTE_WRAP_CHARS))
+    quote_mobject = Paragraph(wrapped_quote, alignment="center", line_spacing=0.6, font_size=QUOTE_FONT_SIZE)
     quote_mobject.set_color_by_gradient(WHITE, YELLOW)
-    quote_mobject.set_width(min(quote_mobject.width, frame_width * 0.8))
-    quote_mobject.set_height(min(quote_mobject.height, frame_height * 0.5))
-    author_mobject = Text(f"{quote_author}", font_size=24, color=YELLOW)
+    quote_mobject.set_width(min(quote_mobject.width, frame_width * 0.86))
+    quote_mobject.set_height(min(quote_mobject.height, frame_height * 0.58))
+    author_mobject = Text(f"{quote_author}", font_size=AUTHOR_FONT_SIZE, color=YELLOW)
     return quote_mobject, author_mobject
 
 def get_audio_duration(audio_file):
@@ -599,7 +726,7 @@ class BaseQuoteScene(Scene):
 
     def apply_audio_effects(self, total_duration):
         """Loops background audio for the entire scene duration."""
-        looped_effect = loop_sound(cool_effect_file, target_duration=total_duration)
+        looped_effect = loop_sound(pick_music() or cool_effect_file, target_duration=total_duration)
         if looped_effect:
             self.add_sound(looped_effect, gain=-5)
 
@@ -627,12 +754,12 @@ class AnimatedQuoteWithBackground(BaseQuoteScene):
         if audio_file and os.path.exists(audio_file):
             voiceover_duration = get_audio_duration(audio_file)
             total_duration = voiceover_duration if voiceover_duration and voiceover_duration > 0 else 7
-            self.add_sound(audio_file, gain=+20)
+            self.add_sound(audio_file, gain=VOICE_GAIN_DB)
         else:
             total_duration = 7
             voiceover_duration = total_duration
         
-        looped_effect = loop_sound(cool_effect_file, target_duration=total_duration)
+        looped_effect = loop_sound(pick_music() or cool_effect_file, target_duration=total_duration)
         if looped_effect and os.path.exists(looped_effect):
             self.add_sound(looped_effect, gain=+5)
         else:
@@ -656,6 +783,8 @@ class AnimatedQuoteWithBackground(BaseQuoteScene):
         author_mobject.next_to(quote_mobject, DOWN, buff=0.5)
         
         self.apply_text_effects(quote_mobject, author_mobject, sync_duration=voiceover_duration)
+        cta_mobject = create_cta_mobject(self.camera.frame_width)
+        self.play(FadeIn(cta_mobject, shift=UP), run_time=CTA_TIME)
         
         self.wait(total_duration)
 
@@ -671,12 +800,12 @@ class EducationCatQuoteScene(BaseQuoteScene):
         if audio_file and os.path.exists(audio_file):
             voiceover_duration = get_audio_duration(audio_file)
             total_duration = voiceover_duration if voiceover_duration and voiceover_duration > 0 else 7
-            self.add_sound(audio_file, gain=+20)
+            self.add_sound(audio_file, gain=VOICE_GAIN_DB)
         else:
             total_duration = 7
             voiceover_duration = total_query_duration = total_duration
         
-        looped_effect = loop_sound(cool_effect_file, target_duration=total_duration)
+        looped_effect = loop_sound(pick_music() or cool_effect_file, target_duration=total_duration)
         if looped_effect and os.path.exists(looped_effect):
             self.add_sound(looped_effect, gain=5)
         else:
@@ -700,6 +829,8 @@ class EducationCatQuoteScene(BaseQuoteScene):
         author_mobject.next_to(quote_mobject, DOWN, buff=0.5)
         
         self.apply_text_effects(quote_mobject, author_mobject, sync_duration=voiceover_duration)
+        cta_mobject = create_cta_mobject(self.camera.frame_width)
+        self.play(FadeIn(cta_mobject, shift=UP), run_time=CTA_TIME)
         
         self.wait(total_duration)
 
