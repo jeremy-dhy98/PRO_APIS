@@ -620,8 +620,107 @@ def _find_rendered_file(scene):
     return best
 
 
+# -------------------------------------------------------------------------
+# FAST RENDER MODE (default): Manim draws ONLY the text on a transparent layer; one ffmpeg pass then adds the
+# background video/image, the audio mix and the final encode. Same look, far fewer Manim frames to draw.
+#   QUOTE_RENDER_MODE=manim  -> old behaviour (everything drawn by Manim, slow)
+#   QUOTE_FPS=30             -> render at 30 fps (halves the work; output folder becomes ...p30)
+# -------------------------------------------------------------------------
+QUOTE_RENDER_MODE = os.environ.get("QUOTE_RENDER_MODE", "fast").strip().lower()
+BG_SPEED = float(os.environ.get("QUOTE_BG_SPEED", "0.5"))      # the footage has always played at half speed
+QUOTE_CRF = int(os.environ.get("QUOTE_CRF", "20"))
+try:
+    config.disable_caching = True      # hashing every Text mobject on each play() is slow and useless here
+    config.progress_bar = "none"
+    if os.environ.get("QUOTE_FPS", "").strip():
+        config.frame_rate = int(os.environ["QUOTE_FPS"])
+    if QUOTE_RENDER_MODE == "fast":
+        config.transparent = True
+except Exception as _e:
+    logging.warning(f"Could not enable fast render mode ({_e}); using normal Manim rendering.")
+
+
+def _fast_mode():
+    try:
+        return QUOTE_RENDER_MODE == "fast" and bool(config.transparent)
+    except Exception:
+        return False
+
+
+def _image_covers_frame(path):
+    """True if the image, fitted to the frame width (as before), covers the whole frame height."""
+    try:
+        with Image.open(path) as im:
+            w, h = im.size
+        return (h / float(w)) >= (config.frame_height / float(config.frame_width)) - 1e-3
+    except Exception:
+        return False
+
+
+def _composite_fast(scene, layer, out_path, total):
+    """ffmpeg: background (video at half speed / image) + transparent text layer + audio mix -> mp4."""
+    W, H, fps = int(config.pixel_width), int(config.pixel_height), int(config.frame_rate)
+    exe = globals().get("FFMPEG_EXE") or "ffmpeg"
+    cmd = [exe, "-y", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    bg_video, bg_image = scene._qe_bg_video, scene._qe_bg_image
+    if bg_video:
+        cmd += ["-stream_loop", "-1", "-i", bg_video]
+        pre = f"setpts=PTS/{BG_SPEED},fps={fps},"
+    elif bg_image:
+        cmd += ["-loop", "1", "-framerate", str(fps), "-i", bg_image]
+        pre = f"fps={fps},"
+    else:
+        cmd += ["-f", "lavfi", "-i", f"color=c=black:s={W}x{H}:r={fps}"]
+        pre = ""
+    cmd += ["-i", layer]
+    audio = [(p, off, g) for (p, off, g) in (scene._qe_audio or []) if p and os.path.exists(p)]
+    for p, _off, _g in audio:
+        cmd += ["-i", p]
+
+    # same fit as before: scale to the frame width, centre-crop if taller, black bars if shorter
+    fit = f"scale={W}:-2,pad={W}:'max(ih,{H})':0:'(oh-ih)/2':color=black,crop={W}:{H}"
+    graph = (f"[0:v]{pre}{fit}[bg];[1:v]format=rgba[fg];"
+             f"[bg][fg]overlay=x=0:y=0:format=auto:shortest=1,format=yuv420p[v]")
+    if audio:
+        parts, labels = [], ""
+        for i, (_p, off, g) in enumerate(audio):
+            f = f"[{2 + i}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={g}dB"
+            if off:
+                f += f",adelay={int(off * 1000)}|{int(off * 1000)}"
+            parts.append(f + f"[a{i}]")
+            labels += f"[a{i}]"
+        mix = (f"{labels}amix=inputs={len(audio)}:duration=longest:normalize=0," if len(audio) > 1 else f"{labels}anull,")
+        graph += ";" + ";".join(parts) + ";" + mix + f"alimiter=limit=0.95,atrim=0:{total:.3f}[a]"
+    cmd += ["-filter_complex", graph, "-map", "[v]"]
+    if audio:
+        cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    cmd += ["-t", f"{total:.3f}", "-r", str(fps), "-c:v", "libx264", "-preset", "veryfast",
+            "-crf", str(QUOTE_CRF), "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_path]
+    r = _subprocess.run(cmd, stdout=_subprocess.PIPE, stderr=_subprocess.PIPE, text=True)
+    if r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) < 10_000:
+        raise RuntimeError("ffmpeg composite failed (set QUOTE_RENDER_MODE=manim to use the old path):\n" + (r.stderr or "")[-1500:])
+
+
 class _LockSafeScene(Scene):
-    """Scene whose finished video is copied to <SceneName>.mp4 even if an old copy is locked by a player."""
+    """Fast composite + lock-safe output: the finished video is copied to <SceneName>.mp4 even if an old copy is locked."""
+
+    _qe_audio = None
+    _qe_bg_video = None
+    _qe_bg_image = None
+    _qe_total = None
+
+    def add_sound(self, sound_file, time_offset=0, gain=None, **kwargs):
+        if _fast_mode():     # ffmpeg mixes the audio in the final pass
+            self._qe_audio = (self._qe_audio or []) + [(sound_file, time_offset or 0, gain or 0)]
+            return
+        return super().add_sound(sound_file, time_offset, gain, **kwargs)
+
+    def tear_down(self):
+        try:
+            self._qe_total = float(self.time)
+        except Exception:
+            pass
+        return super().tear_down()
 
     def render(self, preview=False):
         result = super().render(False)
@@ -629,17 +728,21 @@ class _LockSafeScene(Scene):
         final = temp
         if temp and os.path.basename(temp).startswith("_render_"):
             import shutil as _shutil
-            ext = os.path.splitext(temp)[1]
+            src = temp
+            if _fast_mode():
+                src = os.path.join(os.path.dirname(temp), "_composite_tmp.mp4")
+                _composite_fast(self, temp, src, self._qe_total or 7.0)
+            ext = os.path.splitext(src)[1]
             final = os.path.join(os.path.dirname(temp), type(self).__name__ + ext)
             try:
                 if os.path.exists(final):
                     os.remove(final)
-                _shutil.copyfile(temp, final)
+                _shutil.copyfile(src, final)
             except OSError as e:     # old file still open in a player: keep this render under a new name
                 final = os.path.join(os.path.dirname(temp), f"{type(self).__name__}_{int(_time.time())}{ext}")
                 logging.warning(f"Could not overwrite the previous video ({e}); saved as {final}")
-                _shutil.copyfile(temp, final)
-            for leftover in (temp, os.path.splitext(temp)[0] + ".wav"):   # temp video + Manim's temp audio
+                _shutil.copyfile(src, final)
+            for leftover in (temp, src, os.path.splitext(temp)[0] + ".wav"):   # temp video(s) + Manim's temp audio
                 try:
                     if os.path.exists(leftover):
                         os.remove(leftover)
@@ -1173,10 +1276,15 @@ class AnimatedQuoteWithBackground(_LockSafeScene):
             video_background_file = fetched_video if (fetched_video and os.path.exists(fetched_video)) else VIDEO_PATH
 
         # Break Media Into Constituent Images
-        video_frames = extract_video_frames(video_background_file, fps=30)
+        if _fast_mode():
+            # ffmpeg reads the video directly: no frame extraction, no per-frame background drawing in Manim
+            self._qe_bg_video = video_background_file if os.path.exists(video_background_file) else None
+            video_frames = []
+        else:
+            video_frames = extract_video_frames(video_background_file, fps=30)
         
         bg_frames = video_frames[:MAX_BG_FRAMES] if video_frames else []
-        if not bg_frames:
+        if not bg_frames and not _fast_mode():
             logging.error("No background frames available. Scene will drop visual backdrop channels.")
 
         if bg_frames:
