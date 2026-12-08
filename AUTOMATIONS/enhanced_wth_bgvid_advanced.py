@@ -830,58 +830,152 @@ def extract_video_frames(video_file, fps=30):
         return []
     return sorted([os.path.join(FRAMES_DIR, f) for f in os.listdir(FRAMES_DIR) if f.lower().endswith(('.jpg', '.png'))])
 
-def fetch_quote(max_attempts=3, timeout=10):
-    global quote_data
-    url = "https://zenquotes.io/api/random"
+# =========================================================================
+# QUOTES THAT CAN NEVER COME BACK EMPTY
+# =========================================================================
+# ZenQuotes answers a rate limit with HTTP 200 and a fake "quote" ("Too many requests. Obtain an auth key ...",
+# author "zenquotes.io"), and an outage / empty list used to end as the literal text "No quote found".
+# Every API answer is now validated; the order is  ZenQuotes -> DummyJSON -> a local pool of well-attributed quotes.
+# The local pool avoids repeating a quote that was already used recently (shared by the three scripts via a small
+# file in the temp folder, so two videos rendered on the same day do not get the same fallback quote).
+import re as _qre
+import json as _qjson
+import time as _qtime
+import tempfile as _qtmp
+import random as _qrandom
+import os as _qos
 
-    for attempt in range(1, max_attempts + 1):
-        try:
-            resp = requests.get(url, timeout=timeout)
-            resp.raise_for_status()
+FALLBACK_QUOTES = [
+    {"quote": "The only way to do great work is to love what you do.", "author": "Steve Jobs"},
+    {"quote": "Make it work, make it right, make it fast.", "author": "Kent Beck"},
+    {"quote": "Simplicity is the soul of efficiency.", "author": "Austin Freeman"},
+    {"quote": "Before software can be reusable it first has to be usable.", "author": "Ralph Johnson"},
+    {"quote": "Code is like humor. When you have to explain it, it’s bad.", "author": "Cory House"},
+    {"quote": "Premature optimization is the root of all evil.", "author": "Donald Knuth"},
+    {"quote": "Talk is cheap. Show me the code.", "author": "Linus Torvalds"},
+    {"quote": "Programs must be written for people to read, and only incidentally for machines to execute.", "author": "Harold Abelson"},
+    {"quote": "Any fool can write code that a computer can understand. Good programmers write code that humans can understand.", "author": "Martin Fowler"},
+    {"quote": "Debugging is twice as hard as writing the code in the first place.", "author": "Brian Kernighan"},
+    {"quote": "Simplicity is prerequisite for reliability.", "author": "Edsger W. Dijkstra"},
+    {"quote": "The function of good software is to make the complex appear to be simple.", "author": "Grady Booch"},
+    {"quote": "First, solve the problem. Then, write the code.", "author": "John Johnson"},
+    {"quote": "The best way to predict the future is to invent it.", "author": "Alan Kay"},
+    {"quote": "Well done is better than well said.", "author": "Benjamin Franklin"},
+    {"quote": "Energy and persistence conquer all things.", "author": "Benjamin Franklin"},
+    {"quote": "Imagination is more important than knowledge.", "author": "Albert Einstein"},
+    {"quote": "The important thing is not to stop questioning.", "author": "Albert Einstein"},
+    {"quote": "The unexamined life is not worth living.", "author": "Socrates"},
+    {"quote": "The only thing we have to fear is fear itself.", "author": "Franklin D. Roosevelt"},
+    {"quote": "Genius is one percent inspiration and ninety-nine percent perspiration.", "author": "Thomas Edison"},
+    {"quote": "Stay hungry, stay foolish.", "author": "Steve Jobs"},
+    {"quote": "If I have seen further, it is by standing on the shoulders of giants.", "author": "Isaac Newton"},
+    {"quote": "A journey of a thousand miles begins with a single step.", "author": "Lao Tzu"},
+    {"quote": "He who has a why to live can bear almost any how.", "author": "Friedrich Nietzsche"},
+    {"quote": "Not all those who wander are lost.", "author": "J.R.R. Tolkien"},
+    {"quote": "Little by little, one travels far.", "author": "J.R.R. Tolkien"},
+    {"quote": "The cosmos is within us. We are made of star-stuff.", "author": "Carl Sagan"},
+    {"quote": "Look up at the stars and not down at your feet.", "author": "Stephen Hawking"},
+    {"quote": "Nothing in life is to be feared, it is only to be understood.", "author": "Marie Curie"},
+    {"quote": "Do not wait to strike till the iron is hot; but make it hot by striking.", "author": "William Butler Yeats"},
+    {"quote": "I attribute my success to this: I never gave or took any excuse.", "author": "Florence Nightingale"},
+    {"quote": "The best time to plant a tree was twenty years ago. The second best time is now.", "author": "Chinese Proverb"},
+    {"quote": "Fall seven times, stand up eight.", "author": "Japanese Proverb"},
+    {"quote": "Dream big and dare to fail.", "author": "Norman Vaughan"},
+    {"quote": "It is not the mountain we conquer, but ourselves.", "author": "Edmund Hillary"},
+    {"quote": "What you do every day matters more than what you do once in a while.", "author": "Gretchen Rubin"},
+    {"quote": "Do what you can, with what you have, where you are.", "author": "Theodore Roosevelt"},
+    {"quote": "Courage is grace under pressure.", "author": "Ernest Hemingway"},
+    {"quote": "Perseverance is not a long race; it is many short races one after the other.", "author": "Walter Elliot"},
+    {"quote": "Great things are done by a series of small things brought together.", "author": "Vincent van Gogh"},
+    {"quote": "The most effective way to do it is to do it.", "author": "Amelia Earhart"},
+    {"quote": "You miss one hundred percent of the shots you don’t take.", "author": "Wayne Gretzky"},
+    {"quote": "Success is the sum of small efforts, repeated day in and day out.", "author": "Robert Collier"},
+    {"quote": "Whether you think you can or you think you can’t, you’re right.", "author": "Henry Ford"},
+]
 
+EDUCATION_FALLBACK_QUOTES = [
+    {"quote": "Education is the most powerful weapon which you can use to change the world.", "author": "Nelson Mandela"},
+    {"quote": "An investment in knowledge pays the best interest.", "author": "Benjamin Franklin"},
+    {"quote": "Live as if you were to die tomorrow. Learn as if you were to live forever.", "author": "Mahatma Gandhi"},
+    {"quote": "The beautiful thing about learning is that no one can take it away from you.", "author": "B.B. King"},
+    {"quote": "The roots of education are bitter, but the fruit is sweet.", "author": "Aristotle"},
+    {"quote": "The mind is not a vessel to be filled, but a fire to be kindled.", "author": "Plutarch"},
+    {"quote": "Anyone who stops learning is old, whether at twenty or eighty.", "author": "Henry Ford"},
+    {"quote": "The more that you read, the more things you will know. The more that you learn, the more places you’ll go.", "author": "Dr. Seuss"},
+]
+
+_BAD_QUOTE_RE = _qre.compile(r"too many requests|auth key|no quote found|rate.?limit|zenquotes|api key|unauthori[sz]ed|<[^>]+>|\berror\b", _qre.I)
+_QUOTE_USED_FILE = _qos.path.join(_qtmp.gettempdir(), "manim_quote_fallback_used.json")
+
+
+def _clean_quote_text(text):
+    text = _qre.sub(r"\s+", " ", str(text or "")).strip()
+    return text.strip("\"'\u201c\u201d\u2018\u2019").strip()
+
+
+def is_valid_quote(quote, author):
+    """True only for a real, usable quote: sensible length, a named author, and not an API error message."""
+    q, a = _clean_quote_text(quote), _clean_quote_text(author)
+    if not (12 <= len(q) <= 180):
+        return False
+    if not a or len(a) > 60 or a.lower() in {"unknown", "anonymous", "zenquotes.io", "none", "null"}:
+        return False
+    return not (_BAD_QUOTE_RE.search(q) or _BAD_QUOTE_RE.search(a))
+
+
+def pick_fallback_quote(pool=None):
+    """A quote from the local pool, avoiding the ones used recently (so the day's videos differ)."""
+    pool = pool or FALLBACK_QUOTES
+    try:
+        with open(_QUOTE_USED_FILE, "r", encoding="utf-8") as fh:
+            used = [str(x) for x in _qjson.load(fh)]
+    except Exception:
+        used = []
+    fresh = [item for item in pool if item["quote"] not in used] or pool
+    choice = _qrandom.choice(fresh)
+    try:
+        with open(_QUOTE_USED_FILE, "w", encoding="utf-8") as fh:
+            _qjson.dump(([u for u in used if u != choice["quote"]] + [choice["quote"]])[-40:], fh)
+    except Exception:
+        pass
+    return dict(choice)
+
+
+def get_valid_quote(pool=None, max_attempts=3, timeout=8):
+    """ZenQuotes (validated, with back-off) -> DummyJSON -> local pool.  Never returns an empty or error quote."""
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
+    sources = (
+        ("ZenQuotes", "https://zenquotes.io/api/random",
+         lambda d: (d[0].get("q"), d[0].get("a")) if isinstance(d, list) and d and isinstance(d[0], dict) else (None, None)),
+        ("DummyJSON", "https://dummyjson.com/quotes/random",
+         lambda d: (d.get("quote"), d.get("author")) if isinstance(d, dict) else (None, None)),
+    )
+    for name, url, extract in sources:
+        for attempt in range(1, max_attempts + 1):
             try:
-                data = resp.json()
-            except ValueError as e:
-                raise RuntimeError(f"Invalid JSON from quote API: {e}") from e
-
-            if isinstance(data, list) and data:
-                item = data[0] or {}
-                quote_data = {
-                    "quote": item.get("q", "No quote found"),
-                    "author": item.get("a", "Unknown"),
-                }
-                logging.info(f"Fetched quote: {quote_data}")
-                return quote_data
-
-            raise RuntimeError("Quote API returned unexpected or empty data.")
-
-        except requests.HTTPError as e:
-            status = getattr(e.response, "status_code", None)
-            body = ""
-            if e.response is not None:
-                try:
-                    body = e.response.text[:300]
-                except Exception:
-                    pass
-
-            logging.error(f"fetch_quote HTTP error on attempt {attempt}/{max_attempts}: {status} {body}")
-            if status in {429} or (status is not None and 500 <= status < 600):
+                resp = requests.get(url, headers=headers, timeout=timeout)
+                resp.raise_for_status()
+                q, a = extract(resp.json())
+                if is_valid_quote(q, a):
+                    result = {"quote": _clean_quote_text(q), "author": _clean_quote_text(a)}
+                    logging.info(f"Quote from {name}: {result}")
+                    return result
+                logging.warning(f"{name} returned an unusable quote (rate-limit notice / empty / no author): {q!r} - {a!r}")
+                if name == "ZenQuotes":
+                    break          # a rate-limit notice repeats: go to the next source instead of hammering it
+            except Exception as exc:
+                logging.error(f"{name} quote request failed (attempt {attempt}/{max_attempts}): {exc}")
                 if attempt < max_attempts:
-                    time.sleep((2 ** (attempt - 1)) + random.uniform(0, 0.5))
-                    continue
-            break
-        except (requests.Timeout, requests.ConnectionError, requests.RequestException) as e:
-            logging.error(f"fetch_quote request error on attempt {attempt}/{max_attempts}: {e}")
-            if attempt < max_attempts:
-                time.sleep((2 ** (attempt - 1)) + random.uniform(0, 0.5))
-                continue
-            break
-        except Exception as e:
-            logging.error(f"fetch_quote unexpected error: {e}")
-            break
+                    _qtime.sleep((2 ** (attempt - 1)) + _qrandom.uniform(0, 0.5))
+    result = pick_fallback_quote(pool)
+    logging.info(f"Using a local fallback quote: {result}")
+    return result
 
-    quote_data = {"quote": "No quote found", "author": "Unknown"}
-    logging.info(f"Using fallback quote: {quote_data}")
+
+def fetch_quote(max_attempts=3, timeout=10):
+    """A validated quote: ZenQuotes, then DummyJSON, then the local pool. Never empty (it used to end as 'No quote found')."""
+    global quote_data
+    quote_data = get_valid_quote(FALLBACK_QUOTES, max_attempts=max_attempts, timeout=timeout)
     return quote_data
 
 # =========================================================================
@@ -1256,7 +1350,7 @@ class AnimatedQuoteWithBackground(_LockSafeScene):
             _remove_path_safe(os.path.join(BASE_DIR, tmp_name))
 
         quote_info = fetch_quote()
-        raw = quote_info.get('quote', 'No quote found')
+        raw = quote_info.get('quote') or pick_fallback_quote()['quote']
         display_q = f'"{raw}"'
         author = quote_info.get('author', 'Unknown')
 
